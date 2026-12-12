@@ -99,6 +99,156 @@ def _sanitize_token_for_fasttext(tok: str) -> str:
     )
 
 
+def _train_auxiliary_token_vectors(
+    tok_new: PreTrainedTokenizerBase,
+    texts: Iterable[str],
+    dim: int,
+    epochs: int,
+    max_docs: int,
+) -> dict[int, np.ndarray]:
+    """Train auxiliary distributional vectors for new-tokenizer tokens (for FOCUS).
+
+    Tries backends in order:
+      1. `fasttext` (original FOCUS FastText skip-gram, if installed)
+      2. `gensim.models.FastText` (if gensim is installed)
+      3. Pure SciPy/NumPy shifted-PPMI + Truncated SVD co-occurrence embeddings
+         (zero C++ build dependencies, works cleanly on Python 3.13+).
+    Returns a dict mapping `token_id -> L2-normalized float32 vector`.
+    """
+    # Collect tokenized ID sequences once (bounded by max_docs)
+    token_id_seqs: list[list[int]] = []
+    for text in tqdm(texts, desc="Tokenizing corpus for FOCUS", total=max_docs):
+        if len(token_id_seqs) >= max_docs:
+            break
+        if not text or not text.strip():
+            continue
+        ids = tok_new.encode(text, add_special_tokens=False)
+        if len(ids) >= 4:
+            token_id_seqs.append(ids)
+
+    id_to_tok = {idx: tok for tok, idx in tok_new.get_vocab().items()}
+
+    # Backend 1: official fasttext
+    try:
+        import fasttext  # type: ignore
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as f:
+            corpus_path = f.name
+            for seq in token_id_seqs:
+                line = " ".join(_sanitize_token_for_fasttext(id_to_tok.get(i, str(i))) for i in seq)
+                f.write(line + "\n")
+        try:
+            logger.info("FOCUS backend: fasttext skipgram (%d docs, dim=%d)...", len(token_id_seqs), dim)
+            ft = fasttext.train_unsupervised(
+                corpus_path,
+                model="skipgram",
+                dim=dim,
+                epoch=epochs,
+                minCount=1,
+                ws=5,
+                neg=5,
+                thread=max(os.cpu_count() or 2, 1),
+            )
+            ft_words = set(ft.get_words())
+            vecs: dict[int, np.ndarray] = {}
+            for tid, tok_str in id_to_tok.items():
+                san = _sanitize_token_for_fasttext(tok_str)
+                if san not in ft_words:
+                    continue
+                v = ft.get_word_vector(san).astype(np.float32)
+                n = np.linalg.norm(v)
+                if n > 1e-8:
+                    vecs[tid] = v / n
+            return vecs
+        finally:
+            if os.path.exists(corpus_path):
+                os.remove(corpus_path)
+    except ImportError:
+        pass
+
+    # Backend 2: gensim FastText
+    try:
+        from gensim.models import FastText  # type: ignore
+
+        logger.info("FOCUS backend: gensim FastText (%d docs, dim=%d)...", len(token_id_seqs), dim)
+        sentences = [
+            [_sanitize_token_for_fasttext(id_to_tok.get(i, str(i))) for i in seq]
+            for seq in token_id_seqs
+        ]
+        model = FastText(
+            sentences=sentences,
+            vector_size=dim,
+            window=5,
+            min_count=1,
+            sg=1,
+            epochs=epochs,
+            workers=max(os.cpu_count() or 2, 1),
+        )
+        vecs = {}
+        for tid, tok_str in id_to_tok.items():
+            san = _sanitize_token_for_fasttext(tok_str)
+            if san in model.wv:
+                v = model.wv[san].astype(np.float32)
+                n = np.linalg.norm(v)
+                if n > 1e-8:
+                    vecs[tid] = v / n
+        return vecs
+    except ImportError:
+        pass
+
+    # Backend 3: Pure SciPy/NumPy PPMI + Truncated SVD (dependency-free fallback for Python 3.13)
+    from collections import Counter
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.linalg import svds
+
+    logger.info(
+        "FOCUS backend: SciPy PPMI+SVD co-occurrence (%d docs, dim=%d)...",
+        len(token_id_seqs),
+        dim,
+    )
+    window = 4
+    unigram: Counter[int] = Counter()
+    pair_counts: Counter[tuple[int, int]] = Counter()
+    for seq in token_id_seqs:
+        unigram.update(seq)
+        L = len(seq)
+        for i, center in enumerate(seq):
+            end = min(L, i + window + 1)
+            for j in range(i + 1, end):
+                ctx = seq[j]
+                pair_counts[(center, ctx)] += 1
+                pair_counts[(ctx, center)] += 1
+
+    active_ids = sorted(unigram.keys())
+    if len(active_ids) < 16:
+        return {}
+
+    id_to_row = {tid: r for r, tid in enumerate(active_ids)}
+    n_vocab = len(active_ids)
+    total_pairs = float(sum(pair_counts.values()))
+    total_uni = float(sum(unigram.values()))
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for (u, v), c_uv in pair_counts.items():
+        pmi = np.log((c_uv * total_uni * total_uni) / (unigram[u] * unigram[v] * max(total_pairs, 1.0)) + 1e-12)
+        if pmi > 0.0:
+            rows.append(id_to_row[u])
+            cols.append(id_to_row[v])
+            vals.append(float(pmi))
+
+    mat = csr_matrix((vals, (rows, cols)), shape=(n_vocab, n_vocab), dtype=np.float32)
+    k_svd = min(dim, n_vocab - 2)
+    u_mat, s_vals, _ = svds(mat, k=k_svd)
+    embs = u_mat * np.sqrt(np.maximum(s_vals, 0.0))[None, :]
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    valid = norms[:, 0] > 1e-8
+    embs[valid] = embs[valid] / norms[valid]
+
+    return {active_ids[r]: embs[r].astype(np.float32) for r in range(n_vocab) if valid[r]}
+
+
 @torch.no_grad()
 def initialize_focus(
     old_embeddings: torch.Tensor,
@@ -114,81 +264,40 @@ def initialize_focus(
 ) -> torch.Tensor:
     """FOCUS embedding initialization (Dobler & de Melo, EMNLP 2023).
 
-    Trains an auxiliary FastText model on target-language text tokenized with
+    Trains auxiliary token embeddings on target-language text tokenized with
     `tok_new`, computes cosine similarity between each new token and overlapping
-    tokens in FastText space, and forms sparsemax-weighted combinations of the
-    overlapping original embeddings. Falls back to subword mean for unseen tokens.
+    tokens, and forms sparsemax-weighted combinations of the overlapping original
+    embeddings. Falls back to subword mean for unseen tokens.
     """
-    try:
-        import fasttext  # type: ignore
-    except ImportError as exc:
-        raise ImportError(
-            "fasttext is required for FOCUS initialization. "
-            "Install `fasttext-wheel` or set initialization.method='subword_mean'."
-        ) from exc
-
     # Start from subword_mean so every token has a strong fallback
     new_weight = initialize_subword_mean(
         old_embeddings, tok_old, tok_new, vocab_mapping
     ).float().cpu()
 
     old_fp32 = old_embeddings.detach().float().cpu()
-    id_to_new_tok = {idx: tok for tok, idx in tok_new.get_vocab().items()}
 
-    # 1. Write target-tokenized corpus to a temporary file for FastText
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as f:
-        corpus_path = f.name
-        written = 0
-        for text in tqdm(texts, desc="Tokenizing corpus for FOCUS FastText", total=max_docs):
-            if written >= max_docs:
-                break
-            if not text or not text.strip():
-                continue
-            toks = tok_new.tokenize(text)
-            if len(toks) < 4:
-                continue
-            line = " ".join(_sanitize_token_for_fasttext(t) for t in toks)
-            f.write(line + "\n")
-            written += 1
+    # 1. Train auxiliary distributional vectors (FastText / gensim / PPMI+SVD)
+    aux_vecs = _train_auxiliary_token_vectors(
+        tok_new=tok_new,
+        texts=texts,
+        dim=fasttext_dim,
+        epochs=fasttext_epochs,
+        max_docs=max_docs,
+    )
 
-    logger.info("Training FastText on %d tokenized documents (dim=%d, epochs=%d)...", written, fasttext_dim, fasttext_epochs)
-    try:
-        ft_model = fasttext.train_unsupervised(
-            corpus_path,
-            model="skipgram",
-            dim=fasttext_dim,
-            epoch=fasttext_epochs,
-            minCount=1,
-            ws=5,
-            neg=5,
-            thread=max(os.cpu_count() or 2, 1),
-        )
-    finally:
-        if os.path.exists(corpus_path):
-            os.remove(corpus_path)
-
-    ft_words = set(ft_model.get_words())
-
-    # 2. Collect normalized FastText vectors for overlapping (shared) tokens that appear in FastText
+    # 2. Collect normalized auxiliary vectors for overlapping (shared) tokens
     shared_ft_vecs = []
     shared_old_embs = []
     for new_id, old_id in zip(vocab_mapping.shared_new_ids, vocab_mapping.shared_old_ids):
-        tok_str = id_to_new_tok.get(new_id)
-        if tok_str is None:
+        vec = aux_vecs.get(new_id)
+        if vec is None:
             continue
-        sanitized = _sanitize_token_for_fasttext(tok_str)
-        if sanitized not in ft_words:
-            continue
-        vec = ft_model.get_word_vector(sanitized)
-        norm = np.linalg.norm(vec)
-        if norm < 1e-8:
-            continue
-        shared_ft_vecs.append(vec / norm)
+        shared_ft_vecs.append(vec)
         shared_old_embs.append(old_fp32[old_id])
 
     if len(shared_ft_vecs) < 16:
         logger.warning(
-            "Only %d overlapping tokens found in FastText vocabulary; falling back to subword_mean.",
+            "Only %d overlapping tokens found in auxiliary vocabulary; falling back to subword_mean.",
             len(shared_ft_vecs),
         )
         return new_weight.to(device=old_embeddings.device, dtype=old_embeddings.dtype)
@@ -211,7 +320,6 @@ def initialize_focus(
         k_eff = min(top_k, sims.shape[1])
         top_vals, top_idx = torch.topk(sims, k=k_eff, dim=-1)
         weights = sparsemax(top_vals / temperature, dim=-1)  # [B, k_eff]
-        # Gather corresponding old embeddings and take weighted sum
         selected_embs = shared_old_mat[top_idx]  # [B, k_eff, D]
         combined = torch.einsum("bk,bkd->bd", weights, selected_embs).cpu()
         for row_idx, nid in enumerate(batch_ids):
@@ -221,16 +329,11 @@ def initialize_focus(
         batch_vecs.clear()
 
     for new_id in tqdm(vocab_mapping.new_only_ids, desc="Computing FOCUS embeddings"):
-        tok_str = id_to_new_tok.get(new_id)
-        if tok_str is None:
-            continue
-        sanitized = _sanitize_token_for_fasttext(tok_str)
-        vec = ft_model.get_word_vector(sanitized)
-        norm = np.linalg.norm(vec)
-        if norm < 1e-8:
+        vec = aux_vecs.get(new_id)
+        if vec is None:
             continue
         batch_ids.append(new_id)
-        batch_vecs.append(vec / norm)
+        batch_vecs.append(vec)
         if len(batch_ids) >= 512:
             _flush_batch()
     _flush_batch()

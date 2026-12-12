@@ -14,5 +14,4 @@ seaborn>=0.13.0
 pandas>=2.2.0
 sacrebleu>=2.5.1
 lm-eval>=0.4.8
-fasttext-wheel>=0.9.2
 pytest>=8.0.0
