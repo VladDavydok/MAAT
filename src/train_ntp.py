@@ -17,7 +17,7 @@ import yaml
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from .data import NTPStreamingDataset
+from .data import BackgroundPrefetcher, NTPStreamingDataset
 from .initialization import PartialScaledEmbedding, initialize_subword_mean
 from .model_wrapper import load_base_text_model
 from .tokenizer_utils import compute_vocab_overlap, load_tokenizers
@@ -27,6 +27,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 logger = logging.getLogger("matt.train_ntp")
 
 
@@ -143,7 +145,7 @@ def run_ntp_baseline(
     pbar = tqdm(total=target_tokens, unit="tok", unit_scale=True, desc="NTP Baseline (frozen body)")
     optimizer.zero_grad(set_to_none=True)
 
-    for input_ids in loader:
+    for input_ids in BackgroundPrefetcher(loader, max_prefetch=16):
         input_ids = input_ids.to(device, non_blocking=True)
         outputs = text_model(input_ids=input_ids, use_cache=False)
         hidden = outputs.last_hidden_state  # [B, L, D]

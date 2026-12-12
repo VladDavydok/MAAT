@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterator, Optional
+import queue
+import threading
+from typing import Any, Iterable, Iterator, Optional
 
 import torch
 from datasets import load_dataset
@@ -13,6 +15,55 @@ from transformers import PreTrainedTokenizerBase
 from .segmentation import AlignedExample, align_text
 
 logger = logging.getLogger(__name__)
+
+
+class BackgroundPrefetcher:
+    """Prefetch collated batches on a background thread so GPU never stalls on CPU/HTTP I/O."""
+
+    def __init__(self, iterable: Iterable[Any], max_prefetch: int = 16) -> None:
+        self._iterable = iterable
+        self._max_prefetch = max_prefetch
+
+    def __iter__(self) -> Iterator[Any]:
+        q: queue.Queue[Any] = queue.Queue(maxsize=self._max_prefetch)
+        sentinel = object()
+        err_holder: list[BaseException] = []
+        stop_event = threading.Event()
+
+        def _producer() -> None:
+            try:
+                for item in self._iterable:
+                    if stop_event.is_set():
+                        break
+                    while not stop_event.is_set():
+                        try:
+                            q.put(item, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                err_holder.append(exc)
+            finally:
+                while True:
+                    try:
+                        q.put(sentinel, timeout=0.5)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            break
+
+        t = threading.Thread(target=_producer, daemon=True)
+        t.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                yield item
+            if err_holder:
+                raise err_holder[0]
+        finally:
+            stop_event.set()
 
 
 def stream_text_corpus(

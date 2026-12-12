@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from .aim_loss import compute_aim_loss_batch
-from .data import MATTStreamingDataset, make_matt_collate_fn, stream_text_corpus
+from .data import BackgroundPrefetcher, MATTStreamingDataset, make_matt_collate_fn, stream_text_corpus
 from .initialization import (
     PartialScaledEmbedding,
     initialize_focus,
@@ -33,6 +33,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 logger = logging.getLogger("matt.train")
 
 
@@ -285,7 +287,7 @@ def run_training(
     pbar = tqdm(total=target_tokens, unit="tok", unit_scale=True, desc=f"MATT ({objective}, L{target_layer})")
     optimizer.zero_grad(set_to_none=True)
 
-    for batch in loader:
+    for batch in BackgroundPrefetcher(loader, max_prefetch=16):
         t_ids = batch["teacher_input_ids"].to(device, non_blocking=True)
         t_mask = batch["teacher_attention_mask"].to(device, non_blocking=True)
         s_ids = batch["student_input_ids"].to(device, non_blocking=True)
