@@ -14,9 +14,9 @@ model:
   target_layer: 12
 
 initialization:
-  # "focus" (FastText-based, paper default) or "subword_mean" (fast zero-extra-data fallback)
+  # "focus" (distributional overlap init, paper default) or "subword_mean" (instant fallback)
   method: "focus"
-  fasttext_docs: 200000
+  fasttext_docs: 30000
   fasttext_dim: 100
   fasttext_epochs: 3
   freeze_shared_embeddings: true

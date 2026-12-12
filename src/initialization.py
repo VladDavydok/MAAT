@@ -115,14 +115,14 @@ def _train_auxiliary_token_vectors(
          (zero C++ build dependencies, works cleanly on Python 3.13+).
     Returns a dict mapping `token_id -> L2-normalized float32 vector`.
     """
-    # Collect tokenized ID sequences once (bounded by max_docs)
+    # Collect tokenized ID sequences once (bounded by max_docs & 512 tokens/doc to cap RAM/time)
     token_id_seqs: list[list[int]] = []
     for text in tqdm(texts, desc="Tokenizing corpus for FOCUS", total=max_docs):
         if len(token_id_seqs) >= max_docs:
             break
         if not text or not text.strip():
             continue
-        ids = tok_new.encode(text, add_special_tokens=False)
+        ids = tok_new.encode(text[:4096], add_special_tokens=False)[:512]
         if len(ids) >= 4:
             token_id_seqs.append(ids)
 
@@ -196,49 +196,72 @@ def _train_auxiliary_token_vectors(
     except ImportError:
         pass
 
-    # Backend 3: Pure SciPy/NumPy PPMI + Truncated SVD (dependency-free fallback for Python 3.13)
-    from collections import Counter
-    from scipy.sparse import csr_matrix
+    # Backend 3: Vectorized NumPy/SciPy PPMI + Truncated SVD (fast & low-RAM on Python 3.13)
+    from scipy.sparse import coo_matrix, csr_matrix
     from scipy.sparse.linalg import svds
 
     logger.info(
-        "FOCUS backend: SciPy PPMI+SVD co-occurrence (%d docs, dim=%d)...",
+        "FOCUS backend: Vectorized SciPy PPMI+SVD (%d docs, dim=%d)...",
         len(token_id_seqs),
         dim,
     )
-    window = 4
-    unigram: Counter[int] = Counter()
-    pair_counts: Counter[tuple[int, int]] = Counter()
-    for seq in token_id_seqs:
-        unigram.update(seq)
-        L = len(seq)
-        for i, center in enumerate(seq):
-            end = min(L, i + window + 1)
-            for j in range(i + 1, end):
-                ctx = seq[j]
-                pair_counts[(center, ctx)] += 1
-                pair_counts[(ctx, center)] += 1
+    window = 3
+    vocab_cap = max(max(id_to_tok.keys(), default=0) + 1, 1)
 
-    active_ids = sorted(unigram.keys())
+    # Accumulate sparse co-occurrence matrix in chunks via vectorized NumPy shifts
+    unigram = np.zeros(vocab_cap, dtype=np.int64)
+    cooc = csr_matrix((vocab_cap, vocab_cap), dtype=np.float32)
+
+    chunk_rows: list[np.ndarray] = []
+    chunk_cols: list[np.ndarray] = []
+    chunk_pairs = 0
+
+    def _flush_cooc() -> None:
+        nonlocal cooc, chunk_pairs
+        if not chunk_rows:
+            return
+        r = np.concatenate(chunk_rows)
+        c = np.concatenate(chunk_cols)
+        ones = np.ones(len(r), dtype=np.float32)
+        chunk_mat = coo_matrix((ones, (r, c)), shape=(vocab_cap, vocab_cap), dtype=np.float32).tocsr()
+        cooc = cooc + chunk_mat + chunk_mat.T
+        chunk_rows.clear()
+        chunk_cols.clear()
+        chunk_pairs = 0
+
+    for seq in tqdm(token_id_seqs, desc="Building co-occurrence matrix"):
+        arr = np.asarray(seq, dtype=np.int32)
+        np.add.at(unigram, arr, 1)
+        L = len(arr)
+        for offset in range(1, min(window + 1, L)):
+            chunk_rows.append(arr[:-offset])
+            chunk_cols.append(arr[offset:])
+            chunk_pairs += L - offset
+        if chunk_pairs >= 5_000_000:
+            _flush_cooc()
+    _flush_cooc()
+
+    active_ids = np.flatnonzero(unigram >= 2)
     if len(active_ids) < 16:
         return {}
 
-    id_to_row = {tid: r for r, tid in enumerate(active_ids)}
+    sub = cooc[active_ids][:, active_ids].tocoo()
+    uni_active = unigram[active_ids].astype(np.float64)
+    total_uni = float(uni_active.sum())
+    total_pairs = float(sub.data.sum())
+
+    # Filter rare co-occurrences (count >= 2) and compute Positive PMI in vectorized NumPy
+    keep = sub.data >= 2.0
+    r_idx = sub.row[keep]
+    c_idx = sub.col[keep]
+    c_uv = sub.data[keep].astype(np.float64)
+
+    pmi = np.log((c_uv * total_uni * total_uni) / (uni_active[r_idx] * uni_active[c_idx] * max(total_pairs, 1.0)) + 1e-12)
+    pos = pmi > 0.0
     n_vocab = len(active_ids)
-    total_pairs = float(sum(pair_counts.values()))
-    total_uni = float(sum(unigram.values()))
+    mat = csr_matrix((pmi[pos].astype(np.float32), (r_idx[pos], c_idx[pos])), shape=(n_vocab, n_vocab), dtype=np.float32)
 
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    for (u, v), c_uv in pair_counts.items():
-        pmi = np.log((c_uv * total_uni * total_uni) / (unigram[u] * unigram[v] * max(total_pairs, 1.0)) + 1e-12)
-        if pmi > 0.0:
-            rows.append(id_to_row[u])
-            cols.append(id_to_row[v])
-            vals.append(float(pmi))
-
-    mat = csr_matrix((vals, (rows, cols)), shape=(n_vocab, n_vocab), dtype=np.float32)
+    logger.info("Running Truncated SVD on %dx%d PPMI matrix (nnz=%d)...", n_vocab, n_vocab, mat.nnz)
     k_svd = min(dim, n_vocab - 2)
     u_mat, s_vals, _ = svds(mat, k=k_svd)
     embs = u_mat * np.sqrt(np.maximum(s_vals, 0.0))[None, :]
@@ -246,7 +269,7 @@ def _train_auxiliary_token_vectors(
     valid = norms[:, 0] > 1e-8
     embs[valid] = embs[valid] / norms[valid]
 
-    return {active_ids[r]: embs[r].astype(np.float32) for r in range(n_vocab) if valid[r]}
+    return {int(active_ids[r]): embs[r].astype(np.float32) for r in range(n_vocab) if valid[r]}
 
 
 @torch.no_grad()
