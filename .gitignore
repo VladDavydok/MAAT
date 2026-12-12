@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+checkpoints/
+results/
+*.pt
+*.bin
+*.safetensors
+*.model
+.DS_Store
+wandb/
+.ipynb_checkpoints/

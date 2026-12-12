@@ -1,0 +1,70 @@
+# Configuration for MATT (Model-Aware Tokenizer Transfer)
+# Variant A: Gemma 3 4B PT + Ukrainian replacement tokenizer (matches Paper Appendix E)
+
+model:
+  base_model_id: "google/gemma-3-4b-pt"
+  # Options from the paper:
+  # - "transhumanist-already-exists/tereshchenkoblue-tokenizer" (Appendix E, Gemma 3 4B PT ablations)
+  # - "lapa-llm/tokenizer" (Section 4.1, Gemma 3 12B PT main Ukrainian results)
+  target_tokenizer_id: "transhumanist-already-exists/tereshchenkoblue-tokenizer"
+  dtype: "bfloat16"
+  # 1-based layer depth (0-based index = target_layer - 1).
+  # For Gemma 3 4B (34 layers), global attention layers are at 0-based indices 5, 11, 17, 23, 29.
+  # target_layer=12 -> 0-based index 11 (exact match to Section 4.2 of the paper).
+  target_layer: 12
+
+initialization:
+  # "focus" (FastText-based, paper default) or "subword_mean" (fast zero-extra-data fallback)
+  method: "focus"
+  fasttext_docs: 200000
+  fasttext_dim: 100
+  fasttext_epochs: 3
+  freeze_shared_embeddings: true
+
+data:
+  # Ukrainian corpus from the paper (Table 16)
+  dataset_id: "Goader/kobza"
+  dataset_subset: null
+  dataset_split: "train"
+  text_column: "text"
+  # Fallback if kobza has issues: "HPLT/HPLT2.0_cleaned" with subset "ukr_Cyrl"
+  max_seq_len: 256
+  min_segments: 8
+  # Target training budget in student tokens (Appendix D shows >50% gain in first 5M tokens)
+  target_tokens: 60000000
+  val_documents: 500
+
+training:
+  # "aim" (Eq. 10, full segment-pair loss) or "aim_simplified" (Eq. 11, segment output loss)
+  objective: "aim"
+  batch_size: 8
+  grad_accum_steps: 2
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  warmup_steps: 200
+  lr_scheduler: "constant"  # "constant" (paper Section 3.5) or "cosine"
+  max_grad_norm: 1.0
+  seed: 42
+  log_every_steps: 50
+  save_every_tokens: 10000000
+  output_dir: "checkpoints/gemma3_4b_uk_matt"
+
+ntp_baseline:
+  # Matched compute budget baseline (frozen non-embedding layers + Next Token Prediction)
+  batch_size: 8
+  grad_accum_steps: 2
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  max_seq_len: 256
+  target_tokens: 60000000
+  max_wall_time_minutes: 120
+  output_dir: "checkpoints/gemma3_4b_uk_ntp"
+
+evaluation:
+  # Evaluation protocol matching Appendix I
+  num_fewshot: 3
+  tasks_discriminative:
+    - "belebele_ukr_Cyrl"
+    - "global_mmlu_lite_uk"
+  flores_samples: 200
+  bpb_documents: 500

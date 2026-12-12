@@ -1,0 +1,340 @@
+"""Embedding initialization (Subword Mean & FOCUS) and PartialScaledEmbedding."""
+
+from __future__ import annotations
+
+import logging
+import os
+import tempfile
+from typing import Iterable, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from tqdm.auto import tqdm
+from transformers import PreTrainedTokenizerBase
+
+from .tokenizer_utils import VocabMapping
+
+logger = logging.getLogger(__name__)
+
+
+def sparsemax(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Sparsemax activation (Martins & Astudillo, 2016) used in FOCUS."""
+    z = logits - logits.max(dim=dim, keepdim=True).values
+    z_sorted, _ = torch.sort(z, dim=dim, descending=True)
+    k = torch.arange(1, z.size(dim) + 1, device=z.device, dtype=z.dtype)
+    view_shape = [1] * z.ndim
+    view_shape[dim] = -1
+    k = k.view(*view_shape)
+
+    cumsum = torch.cumsum(z_sorted, dim=dim)
+    support = (1 + k * z_sorted) > cumsum
+    k_z = support.sum(dim=dim, keepdim=True).clamp(min=1)
+    tau_sum = torch.gather(cumsum, dim, k_z - 1)
+    tau = (tau_sum - 1.0) / k_z.to(z.dtype)
+    return torch.clamp(z - tau, min=0.0)
+
+
+@torch.no_grad()
+def initialize_subword_mean(
+    old_embeddings: torch.Tensor,
+    tok_old: PreTrainedTokenizerBase,
+    tok_new: PreTrainedTokenizerBase,
+    vocab_mapping: VocabMapping,
+) -> torch.Tensor:
+    """Initialize shared tokens by exact copy and new tokens by mean of old subtokens."""
+    device = old_embeddings.device
+    dtype = old_embeddings.dtype
+    hidden_dim = old_embeddings.shape[1]
+
+    old_fp32 = old_embeddings.detach().float().cpu()
+    new_weight = torch.empty((vocab_mapping.new_vocab_size, hidden_dim), dtype=torch.float32)
+
+    # Global fallback mean for tokens that cannot be decomposed cleanly
+    mean_vec = old_fp32.mean(dim=0)
+
+    # 1. Copy overlapping (shared) token embeddings
+    if vocab_mapping.shared_new_ids:
+        shared_new = torch.tensor(vocab_mapping.shared_new_ids, dtype=torch.long)
+        shared_old = torch.tensor(vocab_mapping.shared_old_ids, dtype=torch.long)
+        new_weight[shared_new] = old_fp32[shared_old]
+
+    # 2. Decompose each new token using the old tokenizer
+    id_to_new_tok = {idx: tok for tok, idx in tok_new.get_vocab().items()}
+    fallback_count = 0
+
+    for new_id in vocab_mapping.new_only_ids:
+        tok_str = id_to_new_tok.get(new_id)
+        if tok_str is None:
+            new_weight[new_id] = mean_vec
+            fallback_count += 1
+            continue
+
+        decoded = tok_new.convert_tokens_to_string([tok_str])
+        if not decoded:
+            decoded = tok_str
+
+        old_sub_ids = tok_old.encode(decoded, add_special_tokens=False)
+        valid_ids = [i for i in old_sub_ids if 0 <= i < old_fp32.shape[0]]
+        if valid_ids:
+            new_weight[new_id] = old_fp32[valid_ids].mean(dim=0)
+        else:
+            new_weight[new_id] = mean_vec
+            fallback_count += 1
+
+    if fallback_count > 0:
+        logger.info("Subword-mean init used global mean fallback for %d tokens.", fallback_count)
+
+    return new_weight.to(device=device, dtype=dtype)
+
+
+def _sanitize_token_for_fasttext(tok: str) -> str:
+    """Ensure a token contains no ASCII whitespace so FastText treats it as 1 word."""
+    return (
+        tok.replace(" ", "▁")
+        .replace("\t", "<TAB>")
+        .replace("\n", "<NL>")
+        .replace("\r", "<CR>")
+    )
+
+
+@torch.no_grad()
+def initialize_focus(
+    old_embeddings: torch.Tensor,
+    tok_old: PreTrainedTokenizerBase,
+    tok_new: PreTrainedTokenizerBase,
+    vocab_mapping: VocabMapping,
+    texts: Iterable[str],
+    fasttext_dim: int = 100,
+    fasttext_epochs: int = 3,
+    top_k: int = 128,
+    temperature: float = 0.1,
+    max_docs: int = 200_000,
+) -> torch.Tensor:
+    """FOCUS embedding initialization (Dobler & de Melo, EMNLP 2023).
+
+    Trains an auxiliary FastText model on target-language text tokenized with
+    `tok_new`, computes cosine similarity between each new token and overlapping
+    tokens in FastText space, and forms sparsemax-weighted combinations of the
+    overlapping original embeddings. Falls back to subword mean for unseen tokens.
+    """
+    try:
+        import fasttext  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "fasttext is required for FOCUS initialization. "
+            "Install `fasttext-wheel` or set initialization.method='subword_mean'."
+        ) from exc
+
+    # Start from subword_mean so every token has a strong fallback
+    new_weight = initialize_subword_mean(
+        old_embeddings, tok_old, tok_new, vocab_mapping
+    ).float().cpu()
+
+    old_fp32 = old_embeddings.detach().float().cpu()
+    id_to_new_tok = {idx: tok for tok, idx in tok_new.get_vocab().items()}
+
+    # 1. Write target-tokenized corpus to a temporary file for FastText
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as f:
+        corpus_path = f.name
+        written = 0
+        for text in tqdm(texts, desc="Tokenizing corpus for FOCUS FastText", total=max_docs):
+            if written >= max_docs:
+                break
+            if not text or not text.strip():
+                continue
+            toks = tok_new.tokenize(text)
+            if len(toks) < 4:
+                continue
+            line = " ".join(_sanitize_token_for_fasttext(t) for t in toks)
+            f.write(line + "\n")
+            written += 1
+
+    logger.info("Training FastText on %d tokenized documents (dim=%d, epochs=%d)...", written, fasttext_dim, fasttext_epochs)
+    try:
+        ft_model = fasttext.train_unsupervised(
+            corpus_path,
+            model="skipgram",
+            dim=fasttext_dim,
+            epoch=fasttext_epochs,
+            minCount=1,
+            ws=5,
+            neg=5,
+            thread=max(os.cpu_count() or 2, 1),
+        )
+    finally:
+        if os.path.exists(corpus_path):
+            os.remove(corpus_path)
+
+    ft_words = set(ft_model.get_words())
+
+    # 2. Collect normalized FastText vectors for overlapping (shared) tokens that appear in FastText
+    shared_ft_vecs = []
+    shared_old_embs = []
+    for new_id, old_id in zip(vocab_mapping.shared_new_ids, vocab_mapping.shared_old_ids):
+        tok_str = id_to_new_tok.get(new_id)
+        if tok_str is None:
+            continue
+        sanitized = _sanitize_token_for_fasttext(tok_str)
+        if sanitized not in ft_words:
+            continue
+        vec = ft_model.get_word_vector(sanitized)
+        norm = np.linalg.norm(vec)
+        if norm < 1e-8:
+            continue
+        shared_ft_vecs.append(vec / norm)
+        shared_old_embs.append(old_fp32[old_id])
+
+    if len(shared_ft_vecs) < 16:
+        logger.warning(
+            "Only %d overlapping tokens found in FastText vocabulary; falling back to subword_mean.",
+            len(shared_ft_vecs),
+        )
+        return new_weight.to(device=old_embeddings.device, dtype=old_embeddings.dtype)
+
+    device_calc = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    shared_ft_mat = torch.tensor(np.stack(shared_ft_vecs), dtype=torch.float32, device=device_calc)  # [S, d_ft]
+    shared_old_mat = torch.stack(shared_old_embs).to(device=device_calc)  # [S, D]
+
+    # 3. Compute FOCUS weighted combinations in batches for new-only tokens
+    batch_ids = []
+    batch_vecs = []
+    updated = 0
+
+    def _flush_batch() -> None:
+        nonlocal updated
+        if not batch_ids:
+            return
+        q_mat = torch.tensor(np.stack(batch_vecs), dtype=torch.float32, device=device_calc)  # [B, d_ft]
+        sims = q_mat @ shared_ft_mat.T  # [B, S]
+        k_eff = min(top_k, sims.shape[1])
+        top_vals, top_idx = torch.topk(sims, k=k_eff, dim=-1)
+        weights = sparsemax(top_vals / temperature, dim=-1)  # [B, k_eff]
+        # Gather corresponding old embeddings and take weighted sum
+        selected_embs = shared_old_mat[top_idx]  # [B, k_eff, D]
+        combined = torch.einsum("bk,bkd->bd", weights, selected_embs).cpu()
+        for row_idx, nid in enumerate(batch_ids):
+            new_weight[nid] = combined[row_idx]
+        updated += len(batch_ids)
+        batch_ids.clear()
+        batch_vecs.clear()
+
+    for new_id in tqdm(vocab_mapping.new_only_ids, desc="Computing FOCUS embeddings"):
+        tok_str = id_to_new_tok.get(new_id)
+        if tok_str is None:
+            continue
+        sanitized = _sanitize_token_for_fasttext(tok_str)
+        vec = ft_model.get_word_vector(sanitized)
+        norm = np.linalg.norm(vec)
+        if norm < 1e-8:
+            continue
+        batch_ids.append(new_id)
+        batch_vecs.append(vec / norm)
+        if len(batch_ids) >= 512:
+            _flush_batch()
+    _flush_batch()
+
+    logger.info(
+        "FOCUS initialized %d / %d new tokens using %d overlapping anchors.",
+        updated,
+        len(vocab_mapping.new_only_ids),
+        len(shared_ft_vecs),
+    )
+    return new_weight.to(device=old_embeddings.device, dtype=old_embeddings.dtype)
+
+
+class PartialScaledEmbedding(nn.Module):
+    """Embedding layer that optionally freezes overlapping tokens and trains only new ones.
+
+    Preserves Gemma 3's `embed_scale = sqrt(hidden_size)` and zeroing of `padding_idx`.
+    When `freeze_shared=True`, shared token rows are stored as a non-trainable buffer
+    so AdamW allocates optimizer state ONLY for the new tokens.
+    """
+
+    def __init__(
+        self,
+        init_weight: torch.Tensor,
+        vocab_mapping: VocabMapping,
+        embed_scale: float = 1.0,
+        padding_idx: Optional[int] = None,
+        freeze_shared: bool = True,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings, self.embedding_dim = init_weight.shape
+        self.embed_scale = float(embed_scale)
+        self.padding_idx = padding_idx
+        self.freeze_shared = freeze_shared
+
+        if not freeze_shared or vocab_mapping.num_shared == 0:
+            self.full_weight = nn.Parameter(init_weight.detach().clone())
+            self.register_buffer("shared_weight", None)
+            self.new_weight = None
+            self.register_buffer("is_new", None)
+            self.register_buffer("local_idx", None)
+        else:
+            shared_ids = torch.tensor(vocab_mapping.shared_new_ids, dtype=torch.long)
+            new_ids = torch.tensor(vocab_mapping.new_only_ids, dtype=torch.long)
+
+            is_new = torch.zeros(self.num_embeddings, dtype=torch.bool)
+            is_new[new_ids] = True
+
+            local_idx = torch.zeros(self.num_embeddings, dtype=torch.long)
+            local_idx[shared_ids] = torch.arange(len(shared_ids), dtype=torch.long)
+            local_idx[new_ids] = torch.arange(len(new_ids), dtype=torch.long)
+
+            self.full_weight = None
+            self.register_buffer("shared_weight", init_weight[shared_ids].detach().clone())
+            self.new_weight = nn.Parameter(init_weight[new_ids].detach().clone())
+            self.register_buffer("is_new", is_new)
+            self.register_buffer("local_idx", local_idx)
+            self.register_buffer("shared_ids", shared_ids)
+            self.register_buffer("new_ids", new_ids)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.full_weight is not None:
+            emb = F.embedding(input_ids, self.full_weight, padding_idx=self.padding_idx)
+        else:
+            mask_new = self.is_new[input_ids]
+            l_idx = self.local_idx[input_ids]
+            shared_idx = torch.where(mask_new, torch.zeros_like(l_idx), l_idx)
+            new_idx = torch.where(mask_new, l_idx, torch.zeros_like(l_idx))
+
+            # Handle edge case where there are 0 new tokens
+            if self.new_weight.shape[0] == 0:
+                emb = F.embedding(shared_idx, self.shared_weight)
+            else:
+                shared_emb = F.embedding(shared_idx, self.shared_weight)
+                new_emb = F.embedding(new_idx, self.new_weight)
+                emb = torch.where(mask_new.unsqueeze(-1), new_emb, shared_emb)
+
+            if self.padding_idx is not None:
+                pad_mask = (input_ids == self.padding_idx).unsqueeze(-1)
+                emb = emb.masked_fill(pad_mask, 0.0)
+
+        if self.embed_scale != 1.0:
+            emb = emb * self.embed_scale
+        return emb
+
+    def differentiable_full_weight(self) -> torch.Tensor:
+        """Reconstruct [vocab_size, hidden_dim] while keeping gradients flowing into `new_weight`."""
+        if self.full_weight is not None:
+            return self.full_weight
+
+        full = torch.zeros(
+            (self.num_embeddings, self.embedding_dim),
+            device=self.shared_weight.device,
+            dtype=self.shared_weight.dtype,
+        )
+        full = full.index_copy(0, self.shared_ids, self.shared_weight)
+        if self.new_weight.shape[0] > 0:
+            full = full.index_copy(0, self.new_ids, self.new_weight)
+        return full
+
+    @torch.no_grad()
+    def export_full_weight(self) -> torch.Tensor:
+        """Reconstruct the complete [vocab_size, hidden_dim] embedding matrix."""
+        return self.differentiable_full_weight().detach().clone()
+
+    def trainable_parameter_count(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
