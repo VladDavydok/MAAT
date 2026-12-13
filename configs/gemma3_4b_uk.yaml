@@ -51,8 +51,9 @@ training:
 
 ntp_baseline:
   # Matched compute budget baseline (frozen non-embedding layers + Next Token Prediction)
-  batch_size: 8
-  grad_accum_steps: 2
+  # batch_size=4 x grad_accum=4 keeps effective batch=16 while fitting comfortably on L4 (22 GB)
+  batch_size: 4
+  grad_accum_steps: 4
   learning_rate: 1.0e-4
   weight_decay: 0.0
   max_seq_len: 256
