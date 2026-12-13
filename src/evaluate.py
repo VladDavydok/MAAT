@@ -150,15 +150,17 @@ def benchmark_generation_speed(
 def evaluate_flores_translation(
     model: torch.nn.Module,
     tokenizer: PreTrainedTokenizerBase,
-    num_samples: int = 100,
+    num_samples: int = 200,
     num_fewshot: int = 3,
+    batch_size: int = 16,
     device: str = "cuda",
     hf_token: Optional[str] = None,
 ) -> dict[str, Any]:
     """Evaluate 3-shot greedy translation on FLORES+ (en->uk and uk->en) with sacreBLEU.
 
+    Uses left-padded batched generation and stop_strings=['\\n'] (~20x faster than batch=1).
     Prompt format follows Appendix I of the MATT paper:
-        English text: {src}\nUkrainian text: {tgt}
+        English text: {src}\\nUkrainian text: {tgt}
     """
     model.eval()
     en_texts: list[str] = []
@@ -186,6 +188,12 @@ def evaluate_flores_translation(
     eval_en = en_texts[num_fewshot : num_fewshot + num_samples]
     eval_uk = uk_texts[num_fewshot : num_fewshot + num_samples]
 
+    orig_padding_side = tokenizer.padding_side
+    orig_pad_token_id = tokenizer.pad_token_id
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
     def _run_direction(src_list: list[str], tgt_list: list[str], src_label: str, tgt_label: str) -> tuple[float, list[dict[str, str]]]:
         prefix_parts = [
             f"{src_label} text: {s}\n{tgt_label} text: {t}"
@@ -195,32 +203,41 @@ def evaluate_flores_translation(
             )
         ]
         fewshot_prefix = "\n\n".join(prefix_parts) + "\n\n"
+        prompts = [f"{fewshot_prefix}{src_label} text: {src}\n{tgt_label} text:" for src in src_list]
 
         preds: list[str] = []
         samples_preview: list[dict[str, str]] = []
 
-        for idx, (src, ref) in enumerate(tqdm(list(zip(src_list, tgt_list)), desc=f"FLORES {src_label}->{tgt_label}")):
-            prompt = f"{fewshot_prefix}{src_label} text: {src}\n{tgt_label} text:"
-            inp = tokenizer(prompt, return_tensors="pt").to(device)
+        for start in tqdm(range(0, len(prompts), batch_size), desc=f"FLORES {src_label}->{tgt_label} (bs={batch_size})"):
+            batch_prompts = prompts[start : start + batch_size]
+            inp = tokenizer(batch_prompts, return_tensors="pt", padding=True).to(device)
             in_len = inp["input_ids"].shape[1]
             out = model.generate(
                 **inp,
-                max_new_tokens=160,
+                max_new_tokens=128,
                 do_sample=False,
-                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                stop_strings=["\n"],
+                tokenizer=tokenizer,
+                pad_token_id=tokenizer.pad_token_id,
             )
-            raw = tokenizer.decode(out[0, in_len:], skip_special_tokens=True)
-            # Stop at first newline (Appendix I protocol)
-            pred = raw.split("\n")[0].strip()
-            preds.append(pred)
-            if idx < 3:
-                samples_preview.append({"src": src, "ref": ref, "pred": pred})
+            gen_ids = out[:, in_len:]
+            decoded = tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
+            for j, raw in enumerate(decoded):
+                pred = raw.split("\n")[0].strip()
+                preds.append(pred)
+                idx = start + j
+                if idx < 3:
+                    samples_preview.append({"src": src_list[idx], "ref": tgt_list[idx], "pred": pred})
 
         bleu = sacrebleu.corpus_bleu(preds, [tgt_list]).score
         return float(bleu), samples_preview
 
-    bleu_en_uk, prev_en_uk = _run_direction(eval_en, eval_uk, "English", "Ukrainian")
-    bleu_uk_en, prev_uk_en = _run_direction(eval_uk, eval_en, "Ukrainian", "English")
+    try:
+        bleu_en_uk, prev_en_uk = _run_direction(eval_en, eval_uk, "English", "Ukrainian")
+        bleu_uk_en, prev_uk_en = _run_direction(eval_uk, eval_en, "Ukrainian", "English")
+    finally:
+        tokenizer.padding_side = orig_padding_side
+        tokenizer.pad_token_id = orig_pad_token_id
 
     return {
         "benchmark": source_name,
@@ -338,15 +355,24 @@ def evaluate_model(
     results["speed"] = benchmark_generation_speed(model, tokenizer, uk_prompts, device=device)
 
     if run_flores:
-        flores_n = int(cfg["evaluation"].get("flores_samples", 100))
+        flores_n = int(cfg["evaluation"].get("flores_samples", 200))
+        flores_bs = int(cfg["evaluation"].get("flores_batch_size", 16))
         results["flores"] = evaluate_flores_translation(
             model=model,
             tokenizer=tokenizer,
             num_samples=flores_n,
             num_fewshot=int(cfg["evaluation"].get("num_fewshot", 3)),
+            batch_size=flores_bs,
             device=device,
             hf_token=hf_token,
         )
+
+    # Save partial results before lm-eval so BPB/Speed/FLORES are never lost
+    if output_json:
+        out_path = Path(output_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2, ensure_ascii=False)
 
     # Free GPU memory before launching lm-evaluation-harness
     del model
@@ -355,7 +381,7 @@ def evaluate_model(
         torch.cuda.empty_cache()
 
     if run_lm_eval:
-        tasks = list(cfg["evaluation"].get("tasks_discriminative", ["belebele_ukr_Cyrl"]))
+        tasks = list(cfg["evaluation"].get("tasks_discriminative", ["belebele_ukr_Cyrl", "global_mmlu_uk"]))
         lm_eval_dir = str(Path(output_json).parent / f"lm_eval_{name}") if output_json else f"results/lm_eval_{name}"
         if checkpoint is None:
             results["lm_eval"] = run_lm_eval_harness(
