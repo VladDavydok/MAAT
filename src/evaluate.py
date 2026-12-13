@@ -161,16 +161,25 @@ def evaluate_flores_translation(
         English text: {src}\nUkrainian text: {tgt}
     """
     model.eval()
+    en_texts: list[str] = []
+    uk_texts: list[str] = []
+    source_name = "flores_plus"
+
     try:
         ds_en = load_dataset("openlanguagedata/flores_plus", "eng_Latn", split="dev", token=hf_token)
         ds_uk = load_dataset("openlanguagedata/flores_plus", "ukr_Cyrl", split="dev", token=hf_token)
         en_texts = [row["text"] for row in ds_en]
         uk_texts = [row["text"] for row in ds_uk]
-    except Exception as exc:
-        logger.warning("Could not load openlanguagedata/flores_plus (%s); trying facebook/flores fallback.", exc)
-        ds = load_dataset("facebook/flores", "eng_Latn-ukr_Cyrl", split="dev", trust_remote_code=True)
-        en_texts = [row["sentence_eng_Latn"] for row in ds]
-        uk_texts = [row["sentence_ukr_Cyrl"] for row in ds]
+    except Exception as exc1:
+        logger.warning("Could not load openlanguagedata/flores_plus (%s); trying google/wmt24pp (en-uk_UA) fallback.", exc1)
+        try:
+            ds_wmt = load_dataset("google/wmt24pp", "en-uk_UA", split="train", token=hf_token)
+            en_texts = [row["source"] for row in ds_wmt if not row.get("is_bad_source", False)]
+            uk_texts = [row["target"] for row in ds_wmt if not row.get("is_bad_source", False)]
+            source_name = "wmt24pp"
+        except Exception as exc2:
+            logger.error("Could not load any translation benchmark (%s). Skipping translation eval.", exc2)
+            return {"error": str(exc2)}
 
     shots_en = en_texts[:num_fewshot]
     shots_uk = uk_texts[:num_fewshot]
@@ -214,6 +223,7 @@ def evaluate_flores_translation(
     bleu_uk_en, prev_uk_en = _run_direction(eval_uk, eval_en, "Ukrainian", "English")
 
     return {
+        "benchmark": source_name,
         "flores_en_uk_bleu": bleu_en_uk,
         "flores_uk_en_bleu": bleu_uk_en,
         "samples_en_uk": prev_en_uk,
