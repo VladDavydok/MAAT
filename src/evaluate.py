@@ -255,39 +255,51 @@ def run_lm_eval_harness(
     output_dir: str = "results/lm_eval",
     dtype: str = "bfloat16",
     batch_size: str = "auto",
+    mmlu_limit: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Run EleutherAI lm-evaluation-harness (Appendix I protocol: 3-shot, add_bos_token=True)."""
+    """Run EleutherAI lm-evaluation-harness (Appendix I protocol: 3-shot, add_bos_token=True).
+
+    Runs Belebele on full 900 examples and Global MMLU (uk) with optional per-subject limit.
+    """
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    task_str = ",".join(tasks)
     model_args = f"pretrained={model_path_or_id},dtype={dtype},add_bos_token=True"
+    combined_results: dict[str, Any] = {}
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "lm_eval",
-        "--model",
-        "hf",
-        "--model_args",
-        model_args,
-        "--tasks",
-        task_str,
-        "--num_fewshot",
-        str(num_fewshot),
-        "--batch_size",
-        batch_size,
-        "--output_path",
-        output_dir,
-    ]
-    logger.info("Running lm-evaluation-harness: %s", " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    for task in tasks:
+        task_out = str(Path(output_dir) / task)
+        cmd = [
+            sys.executable,
+            "-m",
+            "lm_eval",
+            "--model",
+            "hf",
+            "--model_args",
+            model_args,
+            "--tasks",
+            task,
+            "--num_fewshot",
+            str(num_fewshot),
+            "--batch_size",
+            batch_size,
+            "--output_path",
+            task_out,
+        ]
+        if mmlu_limit is not None and "mmlu" in task:
+            cmd.extend(["--limit", str(mmlu_limit)])
 
-    # Locate the newest results_*.json produced by lm_eval
-    json_files = sorted(Path(output_dir).rglob("results_*.json"), key=lambda p: p.stat().st_mtime)
-    if not json_files:
-        return {}
-    with open(json_files[-1], "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return data.get("results", {})
+        logger.info("Running lm-evaluation-harness: %s", " ".join(cmd))
+        try:
+            subprocess.run(cmd, check=True)
+            json_files = sorted(Path(task_out).rglob("results_*.json"), key=lambda p: p.stat().st_mtime)
+            if json_files:
+                with open(json_files[-1], "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                combined_results.update(data.get("results", {}))
+        except subprocess.CalledProcessError as exc:
+            logger.error("lm_eval failed for task '%s' (%s); continuing.", task, exc)
+            combined_results[task] = {"error": str(exc)}
+
+    return combined_results
 
 
 def evaluate_model(
@@ -310,78 +322,91 @@ def evaluate_model(
     tok_id = base_model_id if checkpoint is None else cfg["model"]["target_tokenizer_id"]
     tokenizer = AutoTokenizer.from_pretrained(tok_id, use_fast=True, token=hf_token)
 
-    # Load validation texts for compression & BPB
-    bpb_docs = int(cfg["evaluation"].get("bpb_documents", 300))
-    val_texts = []
-    for text in stream_text_corpus(
-        dataset_id=cfg["data"]["dataset_id"],
-        split=cfg["data"].get("dataset_split", "train"),
-        subset=cfg["data"].get("dataset_subset"),
-        text_column=cfg["data"].get("text_column", "text"),
-        skip_docs=0,
-        hf_token=hf_token,
-    ):
-        val_texts.append(text)
-        if len(val_texts) >= bpb_docs:
-            break
-
+    # Resume from existing JSON if BPB/Speed/FLORES were already computed
     results: dict[str, Any] = {
         "name": name,
         "base_model_id": base_model_id,
         "tokenizer_id": tok_id,
         "checkpoint": checkpoint,
     }
-    results["compression"] = measure_compression_rate(tokenizer, val_texts)
+    if output_json and os.path.exists(output_json):
+        with open(output_json, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+        if isinstance(prev, dict):
+            results.update(prev)
 
-    # Load full model into GPU
-    if checkpoint is None:
-        model = _load_pretrained_lm(base_model_id, dtype=dtype, hf_token=hf_token).to(device).eval()
+    need_intrinsic = not (
+        "bpb" in results
+        and "speed" in results
+        and (not run_flores or ("flores" in results and "flores_en_uk_bleu" in results.get("flores", {})))
+    )
+
+    if need_intrinsic:
+        bpb_docs = int(cfg["evaluation"].get("bpb_documents", 300))
+        val_texts = []
+        for text in stream_text_corpus(
+            dataset_id=cfg["data"]["dataset_id"],
+            split=cfg["data"].get("dataset_split", "train"),
+            subset=cfg["data"].get("dataset_subset"),
+            text_column=cfg["data"].get("text_column", "text"),
+            skip_docs=0,
+            hf_token=hf_token,
+        ):
+            val_texts.append(text)
+            if len(val_texts) >= bpb_docs:
+                break
+
+        results["compression"] = measure_compression_rate(tokenizer, val_texts)
+
+        if checkpoint is None:
+            model = _load_pretrained_lm(base_model_id, dtype=dtype, hf_token=hf_token).to(device).eval()
+        else:
+            model = load_full_model_with_transferred_embeddings(
+                base_model_id=base_model_id,
+                embed_weight_path=checkpoint,
+                dtype=dtype,
+                hf_token=hf_token,
+                device=device,
+            )
+
+        results["bpb"] = evaluate_bits_per_byte(model, tokenizer, val_texts, device=device)
+
+        uk_prompts = [
+            "Києво-Могилянська академія — один із найстаріших університетів Східної Європи. Історія закладу",
+            "Машинне навчання дозволяє комп'ютерам знаходити закономірності в даних. Основні напрями включають",
+            "Токенізація тексту є критичним етапом для великих мовних моделей, особливо для української мови, оскільки",
+        ]
+        results["speed"] = benchmark_generation_speed(model, tokenizer, uk_prompts, device=device)
+
+        if run_flores:
+            flores_n = int(cfg["evaluation"].get("flores_samples", 200))
+            flores_bs = int(cfg["evaluation"].get("flores_batch_size", 16))
+            results["flores"] = evaluate_flores_translation(
+                model=model,
+                tokenizer=tokenizer,
+                num_samples=flores_n,
+                num_fewshot=int(cfg["evaluation"].get("num_fewshot", 3)),
+                batch_size=flores_bs,
+                device=device,
+                hf_token=hf_token,
+            )
+
+        if output_json:
+            out_path = Path(output_json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2, ensure_ascii=False)
+
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     else:
-        model = load_full_model_with_transferred_embeddings(
-            base_model_id=base_model_id,
-            embed_weight_path=checkpoint,
-            dtype=dtype,
-            hf_token=hf_token,
-            device=device,
-        )
-
-    results["bpb"] = evaluate_bits_per_byte(model, tokenizer, val_texts, device=device)
-
-    uk_prompts = [
-        "Києво-Могилянська академія — один із найстаріших університетів Східної Європи. Історія закладу",
-        "Машинне навчання дозволяє комп'ютерам знаходити закономірності в даних. Основні напрями включають",
-        "Токенізація тексту є критичним етапом для великих мовних моделей, особливо для української мови, оскільки",
-    ]
-    results["speed"] = benchmark_generation_speed(model, tokenizer, uk_prompts, device=device)
-
-    if run_flores:
-        flores_n = int(cfg["evaluation"].get("flores_samples", 200))
-        flores_bs = int(cfg["evaluation"].get("flores_batch_size", 16))
-        results["flores"] = evaluate_flores_translation(
-            model=model,
-            tokenizer=tokenizer,
-            num_samples=flores_n,
-            num_fewshot=int(cfg["evaluation"].get("num_fewshot", 3)),
-            batch_size=flores_bs,
-            device=device,
-            hf_token=hf_token,
-        )
-
-    # Save partial results before lm-eval so BPB/Speed/FLORES are never lost
-    if output_json:
-        out_path = Path(output_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2, ensure_ascii=False)
-
-    # Free GPU memory before launching lm-evaluation-harness
-    del model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        logger.info("Reusing cached BPB/Speed/FLORES for '%s' from %s.", name, output_json)
 
     if run_lm_eval:
-        tasks = list(cfg["evaluation"].get("tasks_discriminative", ["belebele_ukr_Cyrl", "global_mmlu_uk"]))
+        tasks = list(cfg["evaluation"].get("tasks_discriminative", ["belebele_ukr_Cyrl", "global_mmlu_full_uk"]))
+        mmlu_limit = cfg["evaluation"].get("mmlu_limit_per_subject", 20)
         lm_eval_dir = str(Path(output_json).parent / f"lm_eval_{name}") if output_json else f"results/lm_eval_{name}"
         if checkpoint is None:
             results["lm_eval"] = run_lm_eval_harness(
@@ -390,6 +415,7 @@ def evaluate_model(
                 num_fewshot=int(cfg["evaluation"].get("num_fewshot", 3)),
                 output_dir=lm_eval_dir,
                 dtype=dtype_str,
+                mmlu_limit=mmlu_limit,
             )
         else:
             if os.path.exists(tmp_export_dir):
@@ -409,6 +435,7 @@ def evaluate_model(
                     num_fewshot=int(cfg["evaluation"].get("num_fewshot", 3)),
                     output_dir=lm_eval_dir,
                     dtype=dtype_str,
+                    mmlu_limit=mmlu_limit,
                 )
             finally:
                 shutil.rmtree(tmp_export_dir, ignore_errors=True)

@@ -66,7 +66,8 @@ evaluation:
   num_fewshot: 3
   tasks_discriminative:
     - "belebele_ukr_Cyrl"
-    - "global_mmlu_uk"
+    - "global_mmlu_full_uk"
+  mmlu_limit_per_subject: 20
   flores_samples: 200
   flores_batch_size: 16
   bpb_documents: 500

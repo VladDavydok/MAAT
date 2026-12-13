@@ -101,11 +101,18 @@ def build_summary_table(eval_json_paths: list[str]) -> pd.DataFrame:
         lm_res = d.get("lm_eval", {})
         belebele = None
         gmmlu = None
-        for task_key, metrics in lm_res.items():
-            if "belebele" in task_key:
-                belebele = metrics.get("acc,none", metrics.get("acc_norm,none"))
-            elif "mmlu" in task_key:
-                gmmlu = metrics.get("acc,none", metrics.get("acc_norm,none"))
+        if "belebele_ukr_Cyrl" in lm_res and isinstance(lm_res["belebele_ukr_Cyrl"], dict):
+            belebele = lm_res["belebele_ukr_Cyrl"].get("acc,none", lm_res["belebele_ukr_Cyrl"].get("acc_norm,none"))
+        if "global_mmlu_full_uk" in lm_res and isinstance(lm_res["global_mmlu_full_uk"], dict):
+            gmmlu = lm_res["global_mmlu_full_uk"].get("acc,none", lm_res["global_mmlu_full_uk"].get("acc_norm,none"))
+        else:
+            for task_key, metrics in lm_res.items():
+                if not isinstance(metrics, dict):
+                    continue
+                if belebele is None and "belebele" in task_key:
+                    belebele = metrics.get("acc,none", metrics.get("acc_norm,none"))
+                elif gmmlu is None and "mmlu" in task_key:
+                    gmmlu = metrics.get("acc,none", metrics.get("acc_norm,none"))
 
         rows.append(
             {
